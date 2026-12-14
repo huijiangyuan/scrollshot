@@ -1,0 +1,7 @@
+/target
+/dist
+/testdata
+.DS_Store
+*.swp
+*.p12
+*.pem

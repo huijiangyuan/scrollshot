@@ -1,0 +1,11 @@
+[package]
+name = "scrollshot-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono = "0.4"
+eframe = "0.38"
+rfd = "0.18"
+scrollshot-core = { path = "../scrollshot-core" }
+scrollshot-platform = { path = "../scrollshot-platform" }

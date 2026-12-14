@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/scrollshot-core",
+    "crates/scrollshot-platform",
+    "crates/scrollshot-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/huijiangyuan/scrollshot"
+description = "Unlimited streaming scrolling screenshot tool for macOS written in pure Rust"
