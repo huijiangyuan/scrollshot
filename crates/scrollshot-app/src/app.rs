@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use scrollshot_core::{
-    AutoScrollAction, AutoScrollOutcome, AutoScrollPlanner, CaptureSummary, OutputFormat,
-    PageBasis, PageMetrics, ScrollSpeed, ScrollStitcher, SegmentConfig, SplitMode, StitchStep,
-    StreamingSegmenter,
+    transpose_rgba, AutoScrollAction, AutoScrollOutcome, AutoScrollPlanner, CaptureSummary,
+    OutputFormat, PageBasis, PageMetrics, ScrollDirection, ScrollSpeed, ScrollStitcher,
+    SegmentConfig, SplitMode, StitchStep, StreamingSegmenter,
 };
 use scrollshot_platform::{
-    check_permissions, create_capturer, display_for_rect, list_displays, post_scroll_pixels,
-    request_accessibility_permission, request_screen_recording_permission, warp_cursor_to,
-    DisplayInfo, PermissionStatus, ScreenRect,
+    check_permissions, create_capturer, display_for_rect, list_displays,
+    post_scroll_horizontal_pixels, post_scroll_pixels, request_accessibility_permission,
+    request_screen_recording_permission, warp_cursor_to, DisplayInfo, PermissionStatus, ScreenRect,
 };
 
 use crate::overlay::{show_capture_frame, show_region_selector, RegionSelectorState};
@@ -128,6 +128,7 @@ pub struct ScrollShotApp {
     reselect_after_cancel: bool,
 
     // Segmentation & output settings
+    direction: ScrollDirection,
     output_format: OutputFormat,
     split_kind: SplitModeKind,
     height_limit_px: usize,
@@ -168,6 +169,7 @@ impl ScrollShotApp {
             selector: RegionSelectorState::default(),
             capture_session_id: 0,
             reselect_after_cancel: false,
+            direction: ScrollDirection::Vertical,
             output_format: OutputFormat::Png,
             split_kind: SplitModeKind::ByPages,
             height_limit_px: 15_000,
@@ -198,7 +200,10 @@ impl ScrollShotApp {
     fn page_basis_short_label(&self) -> &'static str {
         match self.page_basis_kind {
             PageBasisKind::A4 => "A4 比例",
-            PageBasisKind::Viewport => "按屏高",
+            PageBasisKind::Viewport => match self.direction {
+                ScrollDirection::Vertical => "按屏高",
+                ScrollDirection::Horizontal => "按屏宽",
+            },
             PageBasisKind::Custom => "自定义页",
         }
     }
@@ -285,6 +290,7 @@ impl ScrollShotApp {
         let config = SegmentConfig {
             output_dir: session_dir,
             base_name: "scrollshot".to_string(),
+            direction: self.direction,
             format: self.output_format,
             split_mode: self.current_split_mode(),
             page_basis: self.current_page_basis(),
@@ -299,11 +305,15 @@ impl ScrollShotApp {
         self.preview_revision = 0;
         self.phase = AppPhase::Capturing;
 
+        let ready_status = match self.direction {
+            ScrollDirection::Vertical => "就绪 · 框内向下滚动或开启自动滚动",
+            ScrollDirection::Horizontal => "就绪 · 框内向右滚动或开启自动滚动",
+        };
         if let Ok(mut live) = self.live.lock() {
             *live = LiveCaptureState {
                 running: true,
                 automatic: false,
-                status: "就绪 · 框内手动滚动或开启自动滚动".to_string(),
+                status: ready_status.to_string(),
                 tone: StatusTone::Ready,
                 scale: display.scale,
                 ..Default::default()
@@ -459,6 +469,23 @@ impl eframe::App for ScrollShotApp {
             .fill(BG_CANVAS)
             .inner_margin(Margin::symmetric(14, 12));
 
+        // In Capturing phase, pin the speed switcher & action buttons inside a dedicated bottom
+        // panel BEFORE CentralPanel so the live preview can NEVER push or occlude controls.
+        if self.phase == AppPhase::Capturing {
+            let footer_frame = egui::Frame::NONE.fill(BG_CANVAS).inner_margin(Margin {
+                left: 14,
+                right: 14,
+                top: 6,
+                bottom: 12,
+            });
+            egui::Panel::bottom("capturing_controls")
+                .frame(footer_frame)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    self.ui_capturing_controls(ui, automatic, error.as_deref());
+                });
+        }
+
         egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
@@ -470,10 +497,8 @@ impl eframe::App for ScrollShotApp {
                     AppPhase::Capturing => {
                         self.ui_capturing_view(
                             ui,
-                            automatic,
                             &status,
                             tone,
-                            error.as_deref(),
                             live_w,
                             live_vp,
                             live_h,
@@ -513,7 +538,10 @@ impl ScrollShotApp {
                         });
                 });
                 let subtitle = match self.phase {
-                    AppPhase::Capturing => "第 2 步 · 正在采集选区",
+                    AppPhase::Capturing => match self.direction {
+                        ScrollDirection::Vertical => "第 2 步 · 纵向采集选区",
+                        ScrollDirection::Horizontal => "第 2 步 · 横向采集选区",
+                    },
                     AppPhase::SelectingRegion => "第 1 步 · 正在框选区域",
                     AppPhase::Configure => "无限制流式滚动截屏",
                 };
@@ -543,10 +571,8 @@ impl ScrollShotApp {
     fn ui_capturing_view(
         &mut self,
         ui: &mut egui::Ui,
-        automatic: bool,
         status: &str,
         tone: StatusTone,
-        error: Option<&str>,
         live_w: usize,
         live_vp: usize,
         live_h: usize,
@@ -564,16 +590,19 @@ impl ScrollShotApp {
             StatusTone::Done => (EMERALD, Color32::WHITE),
             StatusTone::Warning => (DANGER, Color32::WHITE),
         };
+        let content_w = ui.available_width().max(200.0);
         egui::Frame::NONE
             .fill(pill_bg)
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                let inner_w = (content_w - 20.0).max(160.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.label(RichText::new(status).size(12.0).strong().color(pill_fg));
             });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
         // 3-column live telemetry cards
         let metrics = PageMetrics::compute(
@@ -583,15 +612,16 @@ impl ScrollShotApp {
             self.current_split_mode(),
             self.current_page_basis(),
         );
+        let is_horiz = self.direction == ScrollDirection::Horizontal;
         let pts = (live_h as f64 / live_scale).round() as usize;
         let gap = 7.0;
-        let tile_w = ((ui.available_width() - gap * 2.0) / 3.0).max(80.0);
+        let tile_w = ((content_w - gap * 2.0) / 3.0).max(80.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             theme::metric_tile(
                 ui,
                 tile_w,
-                "总高度",
+                if is_horiz { "总宽度" } else { "总高度" },
                 &format!("{live_h} px"),
                 &format!("{pts} pt"),
             );
@@ -611,12 +641,20 @@ impl ScrollShotApp {
             );
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        // Recessed live bottom preview card
+        // Recessed live preview card — fills ONLY the remaining CentralPanel space above the
+        // pinned bottom controls; never enlarges the window or clips/occludes buttons.
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                theme::section_title(ui, "实时底部预览");
+                theme::section_title(
+                    ui,
+                    if is_horiz {
+                        "实时右侧预览"
+                    } else {
+                        "实时底部预览"
+                    },
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(r) = self.region {
                         ui.label(
@@ -631,30 +669,40 @@ impl ScrollShotApp {
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             egui::Frame::NONE
                 .fill(BG_WELL)
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
-                    let avail_w = ui.available_width().max(200.0);
-                    let preview_h = 200.0;
+                    let box_w = (ui.available_width() - 2.0).max(80.0);
+                    let box_h = (ui.available_height() - 2.0).max(48.0);
+                    let (box_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(box_w, box_h), egui::Sense::hover());
                     if let Some(tex) = &self.preview_texture {
                         let size = tex.resolution_vec2();
-                        let scale = (avail_w / size.x.max(1.0)).min(preview_h / size.y.max(1.0));
-                        let draw_size = size * scale;
-                        ui.vertical_centered(|ui| {
-                            ui.image((tex.id(), draw_size));
-                        });
-                    } else {
-                        ui.allocate_space(Vec2::new(avail_w, preview_h));
+                        if size.x > 0.0 && size.y > 0.0 {
+                            let scale = (box_rect.width() / size.x).min(box_rect.height() / size.y);
+                            let draw_size = size * scale;
+                            let img_rect =
+                                egui::Rect::from_center_size(box_rect.center(), draw_size);
+                            ui.painter_at(box_rect).image(
+                                tex.id(),
+                                img_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                        }
                     }
                 });
         });
+    }
 
-        ui.add_space(10.0);
-
+    fn ui_capturing_controls(&mut self, ui: &mut egui::Ui, automatic: bool, error: Option<&str>) {
         // Inline speed switcher (takes effect immediately!)
         ui.horizontal(|ui| {
             ui.label(RichText::new("节奏").size(12.0).color(TEXT_SECONDARY));
@@ -671,7 +719,7 @@ impl ScrollShotApp {
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // Primary action controls
         let full_w = ui.available_width();
@@ -680,7 +728,7 @@ impl ScrollShotApp {
         } else {
             ("开始自动滚动", ACCENT)
         };
-        if theme::solid_button(ui, full_w, 38.0, auto_label, 14.0, auto_fill).clicked() {
+        if theme::solid_button(ui, full_w, 36.0, auto_label, 14.0, auto_fill).clicked() {
             if !automatic && !check_permissions().accessibility {
                 request_accessibility_permission();
                 if let Ok(mut live) = self.live.lock() {
@@ -691,7 +739,7 @@ impl ScrollShotApp {
             }
         }
 
-        ui.add_space(7.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             let gap = 7.0;
             let save_w = (full_w - gap * 2.0) * 0.44;
@@ -711,7 +759,7 @@ impl ScrollShotApp {
         });
 
         if let Some(err) = error {
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.colored_label(DANGER, err);
         }
     }
@@ -806,6 +854,18 @@ impl ScrollShotApp {
 
                 // Segmentation & output card
                 theme::card(ui, |ui| {
+                    theme::section_title(ui, "滚动方向");
+                    ui.add_space(5.0);
+                    theme::segmented(
+                        ui,
+                        &mut self.direction,
+                        &[
+                            (ScrollDirection::Vertical, "纵向长图 ↓"),
+                            (ScrollDirection::Horizontal, "横向宽图 →"),
+                        ],
+                    );
+
+                    ui.add_space(10.0);
                     theme::section_title(ui, "输出格式");
                     ui.add_space(5.0);
                     theme::segmented(
@@ -818,6 +878,7 @@ impl ScrollShotApp {
                         ],
                     );
 
+                    let is_horiz = self.direction == ScrollDirection::Horizontal;
                     ui.add_space(10.0);
                     theme::section_title(ui, "自动分段策略");
                     ui.add_space(5.0);
@@ -827,7 +888,10 @@ impl ScrollShotApp {
                         &[
                             (SplitModeKind::Unlimited, "不限制"),
                             (SplitModeKind::ByPages, "按页数"),
-                            (SplitModeKind::ByHeight, "按高度"),
+                            (
+                                SplitModeKind::ByHeight,
+                                if is_horiz { "按宽度" } else { "按高度" },
+                            ),
                             (SplitModeKind::ByFileSize, "按大小"),
                         ],
                     );
@@ -836,8 +900,13 @@ impl ScrollShotApp {
                     let sample_rect = self
                         .region
                         .unwrap_or(ScreenRect::new(0.0, 0.0, 960.0, 700.0));
-                    let est_w = (sample_rect.width * disp.scale).round().max(1.0) as usize;
-                    let est_vp = (sample_rect.height * disp.scale).round().max(1.0) as usize;
+                    let raw_w = (sample_rect.width * disp.scale).round().max(1.0) as usize;
+                    let raw_h = (sample_rect.height * disp.scale).round().max(1.0) as usize;
+                    let (est_w, est_vp) = if is_horiz {
+                        (raw_h, raw_w)
+                    } else {
+                        (raw_w, raw_h)
+                    };
 
                     ui.add_space(8.0);
                     match self.split_kind {
@@ -954,11 +1023,14 @@ impl ScrollShotApp {
 
                     if self.split_kind != SplitModeKind::Unlimited {
                         ui.add_space(6.0);
+                        let seam_text = if is_horiz {
+                            "智能空白缝切分（尽量不切穿文字或表格列）"
+                        } else {
+                            "智能空白缝切分（尽量不腰斩文字或表格行）"
+                        };
                         ui.checkbox(
                             &mut self.smart_seam,
-                            RichText::new("智能空白缝切分（尽量不腰斩文字或表格行）")
-                                .size(12.0)
-                                .color(TEXT_PRIMARY),
+                            RichText::new(seam_text).size(12.0).color(TEXT_PRIMARY),
                         );
                     }
                 });
@@ -1040,14 +1112,25 @@ impl ScrollShotApp {
                         .show(ui, |ui| {
                             let total_png: u64 =
                                 summary.segments.iter().map(|s| s.png_bytes).sum();
-                            let vp_px = self
-                                .region
-                                .map(|r| (r.height * self.active_display().scale).round() as usize)
+                            let (cross_px, total_along_px, vp_axis_pts) = match summary.direction {
+                                ScrollDirection::Vertical => (
+                                    summary.width_px,
+                                    summary.total_height_px,
+                                    self.region.map(|r| r.height),
+                                ),
+                                ScrollDirection::Horizontal => (
+                                    summary.total_height_px,
+                                    summary.width_px,
+                                    self.region.map(|r| r.width),
+                                ),
+                            };
+                            let vp_px = vp_axis_pts
+                                .map(|v| (v * self.active_display().scale).round() as usize)
                                 .unwrap_or(1000);
                             let metrics = PageMetrics::compute(
-                                summary.width_px.max(1),
+                                cross_px.max(1),
                                 vp_px.max(1),
-                                summary.total_height_px,
+                                total_along_px,
                                 self.current_split_mode(),
                                 self.current_page_basis(),
                             );
@@ -1107,9 +1190,14 @@ impl ScrollShotApp {
     }
 
     fn ui_page_basis_row(&mut self, ui: &mut egui::Ui) {
+        let is_horiz = self.direction == ScrollDirection::Horizontal;
         ui.add_space(5.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("页高").size(12.0).color(TEXT_SECONDARY));
+            ui.label(
+                RichText::new(if is_horiz { "页宽" } else { "页高" })
+                    .size(12.0)
+                    .color(TEXT_SECONDARY),
+            );
             if theme::chip_button(ui, "A4 比例", self.page_basis_kind == PageBasisKind::A4)
                 .clicked()
             {
@@ -1117,7 +1205,11 @@ impl ScrollShotApp {
             }
             if theme::chip_button(
                 ui,
-                "选区屏高",
+                if is_horiz {
+                    "选区屏宽"
+                } else {
+                    "选区屏高"
+                },
                 self.page_basis_kind == PageBasisKind::Viewport,
             )
             .clicked()
@@ -1211,9 +1303,19 @@ fn run_capture_worker(
     live: Arc<Mutex<LiveCaptureState>>,
     ctx: egui::Context,
 ) {
+    let direction = config.direction;
+    let is_horiz = direction == ScrollDirection::Horizontal;
+    let orient = |frame: scrollshot_core::ScrollFrame| {
+        if is_horiz {
+            frame.transpose()
+        } else {
+            frame
+        }
+    };
+
     let mut logger = CaptureLogger::open(&config.output_dir);
     logger.log(&format!(
-        "start region=({:.0},{:.0},{:.0}x{:.0}) speed={speed:?} split={:?} format={:?}",
+        "start region=({:.0},{:.0},{:.0}x{:.0}) dir={direction:?} speed={speed:?} split={:?} format={:?}",
         region.x, region.y, region.width, region.height, config.split_mode, config.format
     ));
 
@@ -1237,23 +1339,26 @@ fn run_capture_worker(
     };
     let display = capturer.display();
 
-    let first = match capturer.capture_frame() {
+    let first_raw = match capturer.capture_frame() {
         Ok(f) => f,
         Err(e) => {
             fail(e.to_string(), &mut logger);
             return;
         }
     };
-    let mut last_fp = first.fingerprint();
-    let frame_w = first.width;
-    let frame_h = first.height;
+    let mut last_fp = first_raw.fingerprint();
+    let raw_w = first_raw.width;
+    let raw_h = first_raw.height;
+    let first = orient(first_raw);
+    let cross_px = first.width;
+    let along_vp_px = first.height;
     logger.log(&format!(
-        "first frame {}x{} px (scale {:.1})",
-        frame_w, frame_h, display.scale
+        "first frame {}x{} px (oriented {}x{}, scale {:.1})",
+        raw_w, raw_h, cross_px, along_vp_px, display.scale
     ));
 
     let mut stitcher = ScrollStitcher::new(first);
-    let segmenter = match StreamingSegmenter::new(config, frame_w, frame_h) {
+    let segmenter = match StreamingSegmenter::new(config, cross_px, along_vp_px) {
         Ok(s) => s,
         Err(e) => {
             fail(e.to_string(), &mut logger);
@@ -1304,25 +1409,26 @@ fn run_capture_worker(
     let mut step_counter: usize = 0;
 
     {
-        let (pw, ph, prgba) = stitcher.preview_bottom_rgba(frame_h);
-        let (dw, dh, drgba) = downscale_preview(pw, ph, &prgba, 340);
+        let preview = build_preview(&stitcher, along_vp_px, direction, preview_rev);
         if let Ok(mut s) = live.lock() {
-            s.width_px = frame_w;
-            s.viewport_px = frame_h;
+            s.width_px = cross_px;
+            s.viewport_px = along_vp_px;
             s.total_height_px = stitcher.total_height();
-            s.status = "就绪 · 框内手动滚动或开启自动滚动".to_string();
+            s.status = if is_horiz {
+                "就绪 · 框内向右滚动或开启自动滚动"
+            } else {
+                "就绪 · 框内向下滚动或开启自动滚动"
+            }
+            .to_string();
             s.tone = StatusTone::Ready;
-            s.preview = Some(PreviewSnapshot {
-                width: dw,
-                height: dh,
-                rgba: drgba,
-                revision: preview_rev,
-            });
+            s.preview = Some(preview);
         }
         ctx.request_repaint();
     }
 
     let mut cancelled = false;
+    let mut manual_lost_streak: usize = 0;
+    let mut last_manual_log = Instant::now() - Duration::from_secs(1);
 
     'capture: loop {
         if let Some(err) = writer_err.lock().ok().and_then(|g| g.clone()) {
@@ -1349,7 +1455,14 @@ fn run_capture_worker(
                             StatusTone::Manual
                         };
                         s.status = if automatic {
-                            "正在自动滚动…".to_string()
+                            if is_horiz {
+                                "正在向右自动滚动…"
+                            } else {
+                                "正在向下自动滚动…"
+                            }
+                            .to_string()
+                        } else if is_horiz {
+                            "手动模式 · 在框内向右滚动".to_string()
                         } else {
                             "手动模式 · 在框内向下滚动".to_string()
                         };
@@ -1369,19 +1482,33 @@ fn run_capture_worker(
         }
 
         if automatic {
+            let along_points = if is_horiz {
+                region.width
+            } else {
+                region.height
+            };
             let action =
-                planner.next_action(region.height, stitcher.scrollable_height(), display.scale);
+                planner.next_action(along_points, stitcher.scrollable_height(), display.scale);
             let expected = match action {
                 AutoScrollAction::ScrollDown { points } => {
-                    post_scroll_pixels(region.mid_x(), region.mid_y(), -points);
+                    if is_horiz {
+                        post_scroll_horizontal_pixels(region.mid_x(), region.mid_y(), -points);
+                    } else {
+                        post_scroll_pixels(region.mid_x(), region.mid_y(), -points);
+                    }
                     Some((points as f64 * display.scale).round() as usize)
                 }
                 AutoScrollAction::Backtrack { points } => {
                     logger.log(&format!(
-                        "backtrack up {points} pt (gain={:.2})",
+                        "backtrack {} pt (gain={:.2})",
+                        points,
                         planner.scroll_gain()
                     ));
-                    post_scroll_pixels(region.mid_x(), region.mid_y(), points);
+                    if is_horiz {
+                        post_scroll_horizontal_pixels(region.mid_x(), region.mid_y(), points);
+                    } else {
+                        post_scroll_pixels(region.mid_x(), region.mid_y(), points);
+                    }
                     None
                 }
             };
@@ -1389,18 +1516,18 @@ fn run_capture_worker(
             match capturer.wait_for_scroll_settle(last_fp, 480, 95, 300) {
                 Ok(Some(frame)) => {
                     last_fp = frame.fingerprint();
-                    let mut step = stitcher.add(frame, expected);
+                    let mut step = stitcher.add(orient(frame), expected);
 
                     if step == StitchStep::LostTrack {
                         logger.log(&format!(
-                            "transient LostTrack at height={}, retrying settled capture ({:?})",
+                            "transient LostTrack at len={}, retrying settled capture ({:?})",
                             stitcher.total_height(),
                             stitcher.last_failure()
                         ));
                         std::thread::sleep(Duration::from_millis(200));
                         if let Ok(retry_frame) = capturer.capture_frame() {
                             last_fp = retry_frame.fingerprint();
-                            step = stitcher.add(retry_frame, expected);
+                            step = stitcher.add(orient(retry_frame), expected);
                         }
                     }
 
@@ -1412,7 +1539,7 @@ fn run_capture_worker(
                     step_counter += 1;
                     if step_counter.is_multiple_of(25) || !matches!(step, StitchStep::Grew(_)) {
                         logger.log(&format!(
-                            "step#{step_counter} action={action:?} result={step:?} height={} scrollable={} gain={:.2} fail={:?}",
+                            "step#{step_counter} action={action:?} result={step:?} len={} scrollable={} gain={:.2} fail={:?}",
                             stitcher.total_height(),
                             stitcher.scrollable_height(),
                             planner.scroll_gain(),
@@ -1422,16 +1549,30 @@ fn run_capture_worker(
 
                     let outcome = planner.record(step, expected);
                     let (status_msg, status_tone) = match outcome {
-                        AutoScrollOutcome::Continue => {
-                            ("正在自动滚动…".to_string(), StatusTone::Auto)
-                        }
+                        AutoScrollOutcome::Continue => (
+                            if is_horiz {
+                                "正在向右自动滚动…"
+                            } else {
+                                "正在向下自动滚动…"
+                            }
+                            .to_string(),
+                            StatusTone::Auto,
+                        ),
                         AutoScrollOutcome::Realign => {
                             ("正在自动微调对齐…".to_string(), StatusTone::Realign)
                         }
                         AutoScrollOutcome::ReachedEnd => {
                             automatic = false;
-                            logger.log("reached end of page");
-                            ("已滚动到底 · 可点击完成保存".to_string(), StatusTone::Done)
+                            logger.log("reached end of content");
+                            (
+                                if is_horiz {
+                                    "已滚动到最右 · 可点击完成保存"
+                                } else {
+                                    "已滚动到底 · 可点击完成保存"
+                                }
+                                .to_string(),
+                                StatusTone::Done,
+                            )
                         }
                         AutoScrollOutcome::LostTrack => {
                             automatic = false;
@@ -1448,6 +1589,7 @@ fn run_capture_worker(
                     sync_live(
                         &live,
                         &stitcher,
+                        direction,
                         segments_saved.load(Ordering::Relaxed),
                         saved_png_bytes.load(Ordering::Relaxed),
                         automatic,
@@ -1467,10 +1609,16 @@ fn run_capture_worker(
                         sync_live(
                             &live,
                             &stitcher,
+                            direction,
                             segments_saved.load(Ordering::Relaxed),
                             saved_png_bytes.load(Ordering::Relaxed),
                             automatic,
-                            "已滚动到底 · 可点击完成保存".to_string(),
+                            if is_horiz {
+                                "已滚动到最右 · 可点击完成保存"
+                            } else {
+                                "已滚动到底 · 可点击完成保存"
+                            }
+                            .to_string(),
                             StatusTone::Done,
                             &mut last_preview_time,
                             &mut preview_rev,
@@ -1484,33 +1632,65 @@ fn run_capture_worker(
                 }
             }
         } else {
-            std::thread::sleep(Duration::from_millis(35));
             match capturer.capture_frame() {
                 Ok(frame) => {
                     let fp = frame.fingerprint();
                     if fp == last_fp {
+                        std::thread::sleep(Duration::from_millis(12));
                         continue;
                     }
                     last_fp = fp;
-                    let step = stitcher.add(frame, None);
+                    let step = stitcher.add(orient(frame), None);
                     if stitcher.stable_row_count() > 0 {
                         let rows = stitcher.drain_stable_rows(usize::MAX);
                         let _ = writer_tx.send(WriterTask::Push(rows));
                     }
                     let (status_msg, status_tone) = match step {
-                        StitchStep::LostTrack => (
-                            "跟丢了位置 · 请往回滚一点再慢些往下滚".to_string(),
-                            StatusTone::Warning,
-                        ),
-                        StitchStep::ScrolledUp(_) => (
-                            "已向上回滚 · 继续向下滚动可续接".to_string(),
-                            StatusTone::Realign,
-                        ),
-                        _ => ("手动滚动中…".to_string(), StatusTone::Manual),
+                        StitchStep::LostTrack => {
+                            manual_lost_streak += 1;
+                            if last_manual_log.elapsed() >= Duration::from_millis(500) {
+                                last_manual_log = Instant::now();
+                                logger.log(&format!(
+                                    "manual LostTrack streak={manual_lost_streak} len={} fail={:?}",
+                                    stitcher.total_height(),
+                                    stitcher.last_failure()
+                                ));
+                            }
+                            if manual_lost_streak >= 2 {
+                                (
+                                    if is_horiz {
+                                        "跟丢了位置 · 请往左回滚一点再慢些往右滚"
+                                    } else {
+                                        "跟丢了位置 · 请往回滚一点再慢些往下滚"
+                                    }
+                                    .to_string(),
+                                    StatusTone::Warning,
+                                )
+                            } else {
+                                ("手动滚动中…".to_string(), StatusTone::Manual)
+                            }
+                        }
+                        StitchStep::ScrolledUp(_) => {
+                            manual_lost_streak = 0;
+                            (
+                                if is_horiz {
+                                    "已向左回滚 · 继续向右滚动可续接"
+                                } else {
+                                    "已向上回滚 · 继续向下滚动可续接"
+                                }
+                                .to_string(),
+                                StatusTone::Realign,
+                            )
+                        }
+                        _ => {
+                            manual_lost_streak = 0;
+                            ("手动滚动中…".to_string(), StatusTone::Manual)
+                        }
                     };
                     sync_live(
                         &live,
                         &stitcher,
+                        direction,
                         segments_saved.load(Ordering::Relaxed),
                         saved_png_bytes.load(Ordering::Relaxed),
                         false,
@@ -1560,7 +1740,10 @@ fn run_capture_worker(
             if let Ok(mut s) = live.lock() {
                 s.running = false;
                 s.automatic = false;
-                s.total_height_px = summary.total_height_px;
+                s.total_height_px = match direction {
+                    ScrollDirection::Vertical => summary.total_height_px,
+                    ScrollDirection::Horizontal => summary.width_px,
+                };
                 s.segments_saved = summary.segments.len();
                 s.saved_png_bytes = summary.segments.iter().map(|seg| seg.png_bytes).sum();
                 s.tone = StatusTone::Done;
@@ -1574,10 +1757,31 @@ fn run_capture_worker(
     }
 }
 
+fn build_preview(
+    stitcher: &ScrollStitcher,
+    max_along: usize,
+    direction: ScrollDirection,
+    revision: u64,
+) -> PreviewSnapshot {
+    let (pw, ph, prgba) = stitcher.preview_bottom_rgba(max_along);
+    let (vw, vh, vrgba) = match direction {
+        ScrollDirection::Vertical => (pw, ph, prgba),
+        ScrollDirection::Horizontal => transpose_rgba(pw, ph, &prgba),
+    };
+    let (dw, dh, drgba) = downscale_preview(vw, vh, &vrgba, 420);
+    PreviewSnapshot {
+        width: dw,
+        height: dh,
+        rgba: drgba,
+        revision,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_live(
     live: &Arc<Mutex<LiveCaptureState>>,
     stitcher: &ScrollStitcher,
+    direction: ScrollDirection,
     segments_saved: usize,
     saved_png_bytes: u64,
     automatic: bool,
@@ -1590,14 +1794,12 @@ fn sync_live(
     let preview = if last_preview_time.elapsed() >= Duration::from_millis(250) {
         *last_preview_time = Instant::now();
         *preview_rev += 1;
-        let (pw, ph, prgba) = stitcher.preview_bottom_rgba(stitcher.viewport_height() * 2);
-        let (dw, dh, drgba) = downscale_preview(pw, ph, &prgba, 340);
-        Some(PreviewSnapshot {
-            width: dw,
-            height: dh,
-            rgba: drgba,
-            revision: *preview_rev,
-        })
+        Some(build_preview(
+            stitcher,
+            stitcher.viewport_height() * 2,
+            direction,
+            *preview_rev,
+        ))
     } else {
         None
     };

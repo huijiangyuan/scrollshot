@@ -1,7 +1,10 @@
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use scrollshot_platform::{mouse_location, DisplayInfo, ScreenRect};
+use scrollshot_platform::{lock_overlay_window, mouse_location, DisplayInfo, ScreenRect};
 
 use crate::theme::ACCENT;
+
+const SELECTOR_WINDOW_TITLE: &str = "选择滚动截屏区域";
+const CAPTURE_FRAME_TITLE: &str = "ScrollShot Frame";
 
 #[derive(Default)]
 pub struct RegionSelectorState {
@@ -54,16 +57,20 @@ pub fn show_region_selector(
 
     let id = egui::ViewportId::from_hash_of(("scrollshot_region_selector", state.session_id));
     let builder = egui::ViewportBuilder::default()
-        .with_title("选择滚动截屏区域")
+        .with_title(SELECTOR_WINDOW_TITLE)
         .with_position([display.bounds.x as f32, display.bounds.y as f32])
         .with_inner_size([display.bounds.width as f32, display.bounds.height as f32])
         .with_decorations(false)
+        .with_resizable(false)
+        .with_movable_by_background(false)
         .with_transparent(true)
         .with_has_shadow(false)
         .with_active(true)
         .with_always_on_top();
 
     ctx.show_viewport_immediate(id, builder, |ui, _class| {
+        lock_overlay_window(SELECTOR_WINDOW_TITLE, display.bounds, false);
+
         if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
             cancelled = true;
             return;
@@ -73,6 +80,8 @@ pub fn show_region_selector(
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let full_rect = ui.max_rect();
+                // Explicitly consume clicks & drags across the entire overlay surface.
+                let _ = ui.allocate_rect(full_rect, egui::Sense::click_and_drag());
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
 
                 let (pressed, down, released, press_origin, latest_pos, inner_rect) =
@@ -280,21 +289,27 @@ pub fn show_region_selector(
 /// Aligns drawing to the actual OS `inner_rect` so menu-bar clamping never causes drift.
 pub fn show_capture_frame(ctx: &egui::Context, rect: ScreenRect, session_id: u64) {
     let pad = 4.0_f32;
+    let frame_rect = ScreenRect::new(
+        rect.x - pad as f64,
+        rect.y - pad as f64,
+        rect.width + (pad as f64) * 2.0,
+        rect.height + (pad as f64) * 2.0,
+    );
     let id = egui::ViewportId::from_hash_of(("scrollshot_capture_frame", session_id));
     let builder = egui::ViewportBuilder::default()
-        .with_title("ScrollShot Frame")
-        .with_position([(rect.x as f32) - pad, (rect.y as f32) - pad])
-        .with_inner_size([
-            (rect.width as f32) + pad * 2.0,
-            (rect.height as f32) + pad * 2.0,
-        ])
+        .with_title(CAPTURE_FRAME_TITLE)
+        .with_position([frame_rect.x as f32, frame_rect.y as f32])
+        .with_inner_size([frame_rect.width as f32, frame_rect.height as f32])
         .with_decorations(false)
+        .with_resizable(false)
+        .with_movable_by_background(false)
         .with_transparent(true)
         .with_has_shadow(false)
         .with_always_on_top()
         .with_mouse_passthrough(true);
 
     ctx.show_viewport_immediate(id, builder, |ui, _class| {
+        lock_overlay_window(CAPTURE_FRAME_TITLE, frame_rect, true);
         let inner_rect = ui.input(|i| i.viewport().inner_rect);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)

@@ -112,7 +112,7 @@ pub fn segmented<T: Copy + PartialEq>(
         .show(ui, |ui| {
             let count = options.len().max(1) as f32;
             let gap = 3.0;
-            let item_w = ((ui.available_width() - gap * (count - 1.0)) / count).max(40.0);
+            let item_w = ((ui.available_width() - gap * (count - 1.0) - 1.0) / count).max(40.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for &(value, label) in options {
@@ -199,16 +199,23 @@ pub fn metric_tile(ui: &mut egui::Ui, width: f32, title: &str, primary: &str, su
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(9, 7))
         .show(ui, |ui| {
-            ui.set_min_width((width - 18.0).max(50.0));
-            ui.set_max_width((width - 18.0).max(50.0));
+            // Account for inner_margin(9)*2 + stroke(1)*2 = 20px so 3 tiles never exceed parent width.
+            let inner_w = (width - 20.0).max(50.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.label(RichText::new(title).size(10.5).color(TEXT_MUTED));
-            ui.label(
-                RichText::new(primary)
-                    .size(14.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(primary)
+                        .size(14.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .truncate(),
             );
-            ui.label(RichText::new(sub).size(10.5).color(TEXT_SECONDARY));
+            ui.add(
+                egui::Label::new(RichText::new(sub).size(10.5).color(TEXT_SECONDARY)).truncate(),
+            );
         });
 }
 

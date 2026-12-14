@@ -176,13 +176,15 @@ impl ScrollStitcher {
         let levels = frame.levels(self.bands);
 
         // Identify columns that actually changed between frames (ignores fixed sidebars).
+        // Use a 1% threshold so sparse horizontal column-header letters (e.g. Excel A/B/C)
+        // are retained even in wide columns.
         let mut changed = vec![0usize; self.bands];
         for i in 0..(rows * self.bands) {
             if levels[i] != self.last_levels[i] {
                 changed[i % self.bands] += 1;
             }
         }
-        let moving: Vec<bool> = changed.iter().map(|&c| c * 100 > rows * 3).collect();
+        let moving: Vec<bool> = changed.iter().map(|&c| c * 100 > rows).collect();
         let moving_columns: Vec<usize> = self
             .measurable
             .iter()
@@ -234,6 +236,7 @@ impl ScrollStitcher {
             &current,
             band.clone(),
             0,
+            expected_offset,
         ) {
             Measurement::Found(found, _) => (found, false),
             Measurement::Featureless => {
@@ -251,10 +254,16 @@ impl ScrollStitcher {
             Measurement::Still => return StitchStep::Unchanged,
             Measurement::NoMatch(reason) => {
                 // 1) Check whether a spreadsheet/editor widened its left row-number gutter
-                // (e.g. row 999 -> 1000 shifts the entire grid horizontally by several pixels).
-                let gutter_band = self.proven_header..(rows.saturating_sub(self.proven_footer));
+                // or a trackpad swipe introduced slight cross-axis drift.
+                let gutter_band = if self.proven_header > 0 || self.proven_footer > 0 {
+                    self.proven_header..(rows.saturating_sub(self.proven_footer))
+                } else {
+                    band.clone()
+                };
                 if gutter_band.len() >= 24 {
-                    if let Some(found) = self.measure_with_horizontal_shift(&frame, gutter_band) {
+                    if let Some(found) =
+                        self.measure_with_horizontal_shift(&frame, gutter_band, expected_offset)
+                    {
                         horizontal_shift_used = true;
                         (found, false)
                     } else if let Measurement::Found(up_rows, _) = Self::measure_offset(
@@ -268,6 +277,7 @@ impl ScrollStitcher {
                         &last_sigs,
                         band.clone(),
                         0,
+                        None,
                     ) {
                         self.last_failure = None;
                         return StitchStep::ScrolledUp(up_rows);
@@ -286,6 +296,7 @@ impl ScrollStitcher {
                     &last_sigs,
                     band.clone(),
                     0,
+                    None,
                 ) {
                     self.last_failure = None;
                     return StitchStep::ScrolledUp(up_rows);
@@ -399,6 +410,7 @@ impl ScrollStitcher {
         &self,
         frame: &ScrollFrame,
         band: std::ops::Range<usize>,
+        expected_offset: Option<usize>,
     ) -> Option<usize> {
         // Keep interior measurable bands away from left/right edges so shifted reads stay in-bounds.
         let margin_bands = (32 * self.bands / self.width.max(1)).max(1);
@@ -416,12 +428,14 @@ impl ScrollStitcher {
         let last_sigs = RowSignature::rows(&self.last_levels, self.bands, cols);
 
         let mut best: Option<(isize, usize, f32)> = None;
-        // Rare fallback (only runs on gutter-widening frames like row 999 -> 1000):
-        // scan every integer pixel shift in [-24..=24] so odd-pixel gutter jumps never miss.
-        for dx in -24isize..=24 {
-            if dx == 0 {
-                continue;
-            }
+        // Rare fallback (row-number gutter widening like 999 -> 1000 or trackpad diagonal drift):
+        // scan fine integer shifts in [-16..=16] and step-2 shifts out to [-32..=32].
+        let mut shifts: Vec<isize> = (-16..=16).filter(|&d| d != 0).collect();
+        for d in (18..=32).step_by(2) {
+            shifts.push(-d);
+            shifts.push(d);
+        }
+        for dx in shifts {
             let shifted_levels = frame.levels_shifted(self.bands, dx);
             let shifted_sigs = RowSignature::rows(&shifted_levels, self.bands, cols);
             if let Measurement::Found(off, cost) = Self::measure_offset(
@@ -435,6 +449,7 @@ impl ScrollStitcher {
                 &shifted_sigs,
                 band.clone(),
                 dx,
+                expected_offset,
             ) {
                 if cost < 10.0 && best.is_none_or(|(_, _, bc)| cost < bc) {
                     best = Some((dx, off, cost));
@@ -463,6 +478,7 @@ impl ScrollStitcher {
         current_rows: &[RowSignature],
         band: std::ops::Range<usize>,
         curr_dx: isize,
+        expected_offset: Option<usize>,
     ) -> Measurement {
         let distinctive: Vec<usize> = band.clone().filter(|&r| !current_rows[r].plain).collect();
         let prev_distinctive = band.clone().filter(|&r| !previous_rows[r].plain).count();
@@ -496,7 +512,7 @@ impl ScrollStitcher {
         let (before_groups, before_mean) = build_profiles(previous);
         let (now_groups, now_mean) = build_profiles(current);
 
-        let minimum_overlap = 12.max(distinctive.len() / 6);
+        let minimum_overlap = 12.max(distinctive.len() / 10).min(120);
         let upper = band.end;
 
         let stride = if distinctive.len() > 300 { 3 } else { 1 };
@@ -541,7 +557,7 @@ impl ScrollStitcher {
             }
         }
         medium.sort_by(|a, b| a.1.total_cmp(&b.1));
-        medium.truncate(12);
+        medium.truncate(24);
 
         // Stage 3: Raw-pixel L1 verification across moving columns (resolves fine text inside spreadsheets).
         let width = curr_frame.width;
@@ -570,7 +586,7 @@ impl ScrollStitcher {
         let prev_bgra = prev_frame.format == crate::frame::PixelFormat::Bgra;
         let max_x = (width - 1) as isize;
 
-        let pixel_cost = |offset: usize| -> f32 {
+        let pixel_cost = |offset: usize| -> (f32, f32) {
             let mut per_row: Vec<u32> = Vec::with_capacity(fine_rows.len());
             for &row in &fine_rows {
                 if row + offset < upper {
@@ -600,43 +616,91 @@ impl ScrollStitcher {
                 }
             }
             if per_row.is_empty() {
-                return f32::INFINITY;
+                return (f32::INFINITY, f32::INFINITY);
             }
             per_row.sort_unstable();
-            // Keep 88% best-matching rows: ignores local animated banners while retaining unique table rows.
+            let denom_per_row = (sample_xs.len() * 3) as f32;
+            // 88% trimmed L1 ignores local animated banners while full 100% L1 preserves
+            // sparse unique features (e.g. horizontal spreadsheet column headers A/B/C).
             let kept_len = (per_row.len() * 88 / 100).max(1);
-            let sum: u64 = per_row[..kept_len].iter().map(|&v| v as u64).sum();
-            sum as f32 / (kept_len * sample_xs.len() * 3) as f32
+            let trimmed_sum: u64 = per_row[..kept_len].iter().map(|&v| v as u64).sum();
+            let full_sum: u64 =
+                trimmed_sum + per_row[kept_len..].iter().map(|&v| v as u64).sum::<u64>();
+            (
+                trimmed_sum as f32 / (kept_len as f32 * denom_per_row),
+                full_sum as f32 / (per_row.len() as f32 * denom_per_row),
+            )
         };
 
-        let mut scored: Vec<(usize, f32)> = medium
+        let mut scored: Vec<(usize, f32, f32)> = medium
             .iter()
-            .map(|&(offset, _)| (offset, pixel_cost(offset)))
+            .map(|&(offset, _)| {
+                let (trimmed, full) = pixel_cost(offset);
+                (offset, trimmed, full)
+            })
             .collect();
-        scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+        scored.sort_by(|a, b| {
+            let a_rank = a.1 + 0.20 * a.2.min(6.0);
+            let b_rank = b.1 + 0.20 * b.2.min(6.0);
+            a_rank.total_cmp(&b_rank)
+        });
 
-        let Some(&(best, best_cost)) = scored.first() else {
+        let Some(&(best, best_trimmed, best_full)) = scored.first() else {
             return Measurement::NoMatch("no shift leaves enough overlap".to_string());
         };
-        let still = pixel_cost(0);
-        if curr_dx == 0 && still < 2.5 && still <= best_cost {
+        let (still_trimmed, still_full) = pixel_cost(0);
+        if curr_dx == 0
+            && still_trimmed < 2.5
+            && still_trimmed <= best_trimmed
+            && still_full <= best_full + 0.05
+        {
             return Measurement::Still;
         }
-        let runner_up = scored
+        let (ru_trimmed, ru_full) = scored
             .iter()
             .skip(1)
-            .find(|&&(off, _)| off.abs_diff(best) > 4)
-            .map(|&(_, c)| c)
-            .unwrap_or(f32::INFINITY);
+            .find(|&&(off, _, _)| off.abs_diff(best) > 8)
+            .map(|&(_, t, f)| (t, f))
+            .unwrap_or((f32::INFINITY, f32::INFINITY));
 
-        let clearly_better_than_runner_up =
-            best_cost < runner_up * 0.85 || (best_cost < 2.0 && runner_up > best_cost + 0.8);
+        let trimmed_clear = best_trimmed < 14.0
+            && best_trimmed < still_trimmed * 0.65
+            && (best_trimmed < ru_trimmed * 0.85
+                || (best_trimmed < 2.0 && ru_trimmed > best_trimmed + 0.8));
 
-        if best_cost < 14.0 && best_cost < still * 0.65 && clearly_better_than_runner_up {
-            Measurement::Found(best, best_cost)
+        let full_clear = best_trimmed < 1.5
+            && best_full < 4.0
+            && best_full < still_full * 0.65
+            && still_full > best_full + 0.03
+            && best_full < ru_full * 0.75
+            && ru_full > best_full + 0.02;
+
+        if trimmed_clear || full_clear {
+            Measurement::Found(best, best_trimmed)
+        } else if let Some(exp) = expected_offset {
+            // Pure periodic grid region (e.g. empty spreadsheet columns with identical gridlines):
+            // multiple periodic shifts match identically; pick the near-zero shift closest to expected.
+            if best_trimmed < 0.5 && best_full < 0.35 && still_full > best_full + 0.02 {
+                let lo = (exp / 3).max(1);
+                let hi = (exp * 2).max(exp + 64);
+                if let Some(&(near_off, _, near_full)) = scored
+                    .iter()
+                    .filter(|&&(off, t, f)| {
+                        off >= lo && off <= hi && t < 0.5 && f <= best_full + 0.15
+                    })
+                    .min_by_key(|&&(off, _, _)| off.abs_diff(exp))
+                {
+                    return Measurement::Found(near_off, near_full);
+                }
+            }
+            Measurement::NoMatch(format!(
+                "best {best} ({best_trimmed:.2}/{best_full:.2}), still {still_trimmed:.2}/{still_full:.2}, other {ru_trimmed:.2}/{ru_full:.2}, rows {}/{}",
+                distinctive.len(),
+                band.len()
+            ))
         } else {
             Measurement::NoMatch(format!(
-                "best {best} ({best_cost:.2}), still {still:.2}, other {runner_up:.2}, rows {}/{}",
+                "best {best} ({best_trimmed:.2}/{best_full:.2}), still {still_trimmed:.2}/{still_full:.2}, other {ru_trimmed:.2}/{ru_full:.2}, rows {}/{}",
                 distinctive.len(),
                 band.len()
             ))

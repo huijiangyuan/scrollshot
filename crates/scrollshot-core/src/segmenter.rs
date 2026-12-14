@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::export::{encode_png_rgba, ExportError, StreamingPdfWriter};
+use crate::frame::{transpose_rgba, ScrollDirection};
 
 /// Output artifact format(s).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,11 +63,12 @@ pub enum SplitMode {
 pub struct SegmentConfig {
     pub output_dir: PathBuf,
     pub base_name: String,
+    pub direction: ScrollDirection,
     pub format: OutputFormat,
     pub split_mode: SplitMode,
     pub page_basis: PageBasis,
     /// When true, searches slightly above the target cut row for a blank / low-gradient seam
-    /// so text or spreadsheet rows are not sliced in half.
+    /// so text or spreadsheet rows/columns are not sliced in half.
     pub smart_seam: bool,
     /// Display backing scale factor (e.g. 2.0 on Retina) used for PDF page sizing in points.
     pub scale: f64,
@@ -120,6 +122,7 @@ impl PageMetrics {
 #[derive(Debug, Clone)]
 pub struct SavedSegment {
     pub index: usize,
+    pub width_px: usize,
     pub height_px: usize,
     pub png_bytes: u64,
     pub png_path: Option<PathBuf>,
@@ -129,6 +132,7 @@ pub struct SavedSegment {
 #[derive(Debug, Clone)]
 pub struct CaptureSummary {
     pub output_dir: PathBuf,
+    pub direction: ScrollDirection,
     pub width_px: usize,
     pub total_height_px: usize,
     pub segments: Vec<SavedSegment>,
@@ -278,6 +282,16 @@ impl StreamingSegmenter {
         }
     }
 
+    fn encode_oriented_png(&self, rows: usize, slice: &[u8]) -> Result<Vec<u8>, ExportError> {
+        match self.config.direction {
+            ScrollDirection::Vertical => encode_png_rgba(self.width as u32, rows as u32, slice),
+            ScrollDirection::Horizontal => {
+                let (w, h, oriented) = transpose_rgba(self.width, rows, slice);
+                encode_png_rgba(w as u32, h as u32, &oriented)
+            }
+        }
+    }
+
     /// Pushes newly finalized RGBA rows and flushes any completed segments to disk.
     pub fn push_rows(&mut self, rgba: &[u8]) -> Result<Vec<SavedSegment>, ExportError> {
         if rgba.is_empty() {
@@ -291,7 +305,6 @@ impl StreamingSegmenter {
             SplitMode::Unlimited => {}
             SplitMode::ByHeight { .. } | SplitMode::ByPages { .. } => {
                 let target = self.target_height_px().unwrap_or(15_000);
-                // Keep a tiny lookahead of 1 row if smart_seam is enabled so `next_line` can be inspected.
                 while self.buffered_rows() >= target {
                     let cut = if self.config.smart_seam {
                         let search = 240.min(target / 6);
@@ -308,11 +321,8 @@ impl StreamingSegmenter {
                 while self.buffered_rows() >= self.next_size_probe_rows.max(32) {
                     let rows = self.buffered_rows();
                     let row_bytes = self.width * 4;
-                    let encoded = encode_png_rgba(
-                        self.width as u32,
-                        rows as u32,
-                        &self.buffer[..rows * row_bytes],
-                    )?;
+                    let encoded =
+                        self.encode_oriented_png(rows, &self.buffer[..rows * row_bytes])?;
                     let len = encoded.len() as u64;
                     let actual_bpr = (len as f64 / rows.max(1) as f64).max(4.0);
                     self.est_bytes_per_row = self.est_bytes_per_row * 0.35 + actual_bpr * 0.65;
@@ -320,7 +330,6 @@ impl StreamingSegmenter {
                     if len <= max_bytes {
                         let ratio = len as f64 / max_bytes as f64;
                         if ratio >= 0.85 {
-                            // Right in the sweet spot: flush directly reusing `encoded`!
                             if self.config.smart_seam && rows > 64 {
                                 let search = 160.min(rows / 8);
                                 let cut = find_best_seam_row(
@@ -342,7 +351,6 @@ impl StreamingSegmenter {
                                     .round()
                                     .max(32.0) as usize;
                         } else {
-                            // Still below 85% of target size: compute next probe row count and wait.
                             let remaining_bytes = (max_bytes as f64 * 0.92) - len as f64;
                             let add_rows = (remaining_bytes / self.est_bytes_per_row)
                                 .round()
@@ -351,9 +359,8 @@ impl StreamingSegmenter {
                             break;
                         }
                     } else {
-                        // Overshot `max_bytes`: binary-search the largest row count that fits `<= max_bytes`.
                         let (best_rows, best_png) = self.binary_search_fit(rows, max_bytes)?;
-                        let final_cut = if self.config.smart_seam && best_rows > 48 {
+                        if self.config.smart_seam && best_rows > 48 {
                             let search = 120.min(best_rows / 10);
                             let candidate = find_best_seam_row(
                                 &self.buffer,
@@ -363,27 +370,20 @@ impl StreamingSegmenter {
                             );
                             if candidate == best_rows {
                                 newly_saved.push(self.flush_rows(best_rows, Some(best_png))?);
-                                best_rows
                             } else {
-                                // Smaller slice is almost always <= max_bytes; verify cleanly.
-                                let sub_png = encode_png_rgba(
-                                    self.width as u32,
-                                    candidate as u32,
+                                let sub_png = self.encode_oriented_png(
+                                    candidate,
                                     &self.buffer[..candidate * row_bytes],
                                 )?;
                                 if sub_png.len() as u64 <= max_bytes {
                                     newly_saved.push(self.flush_rows(candidate, Some(sub_png))?);
-                                    candidate
                                 } else {
                                     newly_saved.push(self.flush_rows(best_rows, Some(best_png))?);
-                                    best_rows
                                 }
                             }
                         } else {
                             newly_saved.push(self.flush_rows(best_rows, Some(best_png))?);
-                            best_rows
-                        };
-                        let _ = final_cut;
+                        }
                         self.next_size_probe_rows = ((max_bytes as f64 * 0.88)
                             / self.est_bytes_per_row)
                             .round()
@@ -406,15 +406,10 @@ impl StreamingSegmenter {
         let mut best_rows = 1usize;
         let mut best_png: Option<Vec<u8>> = None;
 
-        // First jump close to the estimated row count for fast convergence.
         let guess = ((max_bytes as f64 * 0.92) / self.est_bytes_per_row)
             .round()
             .clamp(1.0, hi as f64) as usize;
-        let probe = encode_png_rgba(
-            self.width as u32,
-            guess as u32,
-            &self.buffer[..guess * row_bytes],
-        )?;
+        let probe = self.encode_oriented_png(guess, &self.buffer[..guess * row_bytes])?;
         let probe_len = probe.len() as u64;
         self.est_bytes_per_row = (probe_len as f64 / guess.max(1) as f64).max(4.0);
         if probe_len <= max_bytes {
@@ -430,11 +425,7 @@ impl StreamingSegmenter {
                 break;
             }
             let mid = lo + (hi - lo) / 2;
-            let png = encode_png_rgba(
-                self.width as u32,
-                mid as u32,
-                &self.buffer[..mid * row_bytes],
-            )?;
+            let png = self.encode_oriented_png(mid, &self.buffer[..mid * row_bytes])?;
             let len = png.len() as u64;
             if len <= max_bytes {
                 best_rows = mid;
@@ -450,11 +441,7 @@ impl StreamingSegmenter {
 
         let best_png = match best_png {
             Some(p) => p,
-            None => encode_png_rgba(
-                self.width as u32,
-                best_rows as u32,
-                &self.buffer[..best_rows * row_bytes],
-            )?,
+            None => self.encode_oriented_png(best_rows, &self.buffer[..best_rows * row_bytes])?,
         };
         Ok((best_rows, best_png))
     }
@@ -469,6 +456,15 @@ impl StreamingSegmenter {
         let slice: Vec<u8> = self.buffer.drain(..byte_len).collect();
         let index = self.segments.len() + 1;
 
+        let (out_w, out_h, oriented_opt) = match self.config.direction {
+            ScrollDirection::Vertical => (self.width, rows, None),
+            ScrollDirection::Horizontal => {
+                let (w, h, transposed) = transpose_rgba(self.width, rows, &slice);
+                (w, h, Some(transposed))
+            }
+        };
+        let oriented_pixels: &[u8] = oriented_opt.as_deref().unwrap_or(&slice);
+
         let (png_path, png_bytes) = if self.config.format.writes_png() {
             let filename = if matches!(self.config.split_mode, SplitMode::Unlimited) && index == 1 {
                 format!("{}.png", self.config.base_name)
@@ -478,7 +474,7 @@ impl StreamingSegmenter {
             let path = self.config.output_dir.join(filename);
             let bytes = match pre_encoded_png {
                 Some(b) => b,
-                None => encode_png_rgba(self.width as u32, rows as u32, &slice)?,
+                None => encode_png_rgba(out_w as u32, out_h as u32, oriented_pixels)?,
             };
             std::fs::write(&path, &bytes)?;
             (Some(path), bytes.len() as u64)
@@ -487,13 +483,14 @@ impl StreamingSegmenter {
         };
 
         if let Some(pdf) = self.pdf_writer.as_mut() {
-            pdf.add_page_rgba(self.width as u32, rows as u32, &slice)?;
+            pdf.add_page_rgba(out_w as u32, out_h as u32, oriented_pixels)?;
         }
 
         self.total_flushed_rows += rows;
         let seg = SavedSegment {
             index,
-            height_px: rows,
+            width_px: out_w,
+            height_px: out_h,
             png_bytes,
             png_path,
         };
@@ -503,17 +500,12 @@ impl StreamingSegmenter {
 
     /// Flushes all remaining buffered rows and finalizes PDF (if enabled).
     pub fn finish(mut self) -> Result<CaptureSummary, ExportError> {
-        // If `ByFileSize` still has > max_bytes buffered in the tail, run one final split loop.
         if let SplitMode::ByFileSize { max_bytes } = self.config.split_mode {
             let max_bytes = max_bytes.max(16 * 1024);
             while self.buffered_rows() > 0 {
                 let rows = self.buffered_rows();
                 let row_bytes = self.width * 4;
-                let encoded = encode_png_rgba(
-                    self.width as u32,
-                    rows as u32,
-                    &self.buffer[..rows * row_bytes],
-                )?;
+                let encoded = self.encode_oriented_png(rows, &self.buffer[..rows * row_bytes])?;
                 if encoded.len() as u64 <= max_bytes || rows == 1 {
                     self.flush_rows(rows, Some(encoded))?;
                     break;
@@ -552,10 +544,16 @@ impl StreamingSegmenter {
             0
         };
 
+        let (summary_w, summary_h) = match self.config.direction {
+            ScrollDirection::Vertical => (self.width, self.total_flushed_rows),
+            ScrollDirection::Horizontal => (self.total_flushed_rows, self.width),
+        };
+
         Ok(CaptureSummary {
             output_dir: self.config.output_dir,
-            width_px: self.width,
-            total_height_px: self.total_flushed_rows,
+            direction: self.config.direction,
+            width_px: summary_w,
+            total_height_px: summary_h,
             segments: self.segments,
             pdf_path: self.pdf_path,
             pdf_bytes,

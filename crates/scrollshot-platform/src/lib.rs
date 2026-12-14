@@ -164,11 +164,33 @@ pub fn mouse_location() -> (f64, f64) {
     }
 }
 
+/// Locks an overlay window natively on macOS so it cannot be dragged or resized,
+/// aligns its exact screen rect, and configures click passthrough.
+pub fn lock_overlay_window(title: &str, rect: ScreenRect, mouse_passthrough: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_input::lock_overlay_window(title, rect, mouse_passthrough)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, rect, mouse_passthrough);
+        false
+    }
+}
+
 pub fn warp_cursor_to(x: f64, y: f64) {
     #[cfg(target_os = "macos")]
     macos_input::warp_cursor_to(x, y);
     #[cfg(not(target_os = "macos"))]
     let _ = (x, y);
+}
+
+/// Posts a horizontal pixel scroll wheel event at `(x, y)`. Negative `delta_points` scrolls right; positive scrolls left.
+pub fn post_scroll_horizontal_pixels(x: f64, y: f64, delta_points: i32) {
+    #[cfg(target_os = "macos")]
+    macos_input::post_scroll_horizontal_pixels(x, y, delta_points);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (x, y, delta_points);
 }
 
 /// Posts a pixel scroll wheel event at `(x, y)`. Negative `delta_points` scrolls down; positive scrolls up.

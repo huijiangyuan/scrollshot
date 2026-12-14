@@ -82,6 +82,11 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$ROOT_DIR/target/release/scrollshot-app" "$APP_DIR/Contents/MacOS/scrollshot-app"
 chmod +x "$APP_DIR/Contents/MacOS/scrollshot-app"
 cp "$ROOT_DIR/resources/Info.plist" "$APP_DIR/Contents/Info.plist"
+if [[ -n "${APP_VERSION:-}" ]]; then
+    CLEAN_VERSION="${APP_VERSION#v}"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $CLEAN_VERSION" "$APP_DIR/Contents/Info.plist" || true
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $CLEAN_VERSION" "$APP_DIR/Contents/Info.plist" || true
+fi
 cp "$TMP_DIR/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 # Prefer a stable local signing identity so macOS TCC permissions persist across rebuilds.

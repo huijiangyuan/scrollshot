@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use scrollshot_core::{
     find_best_seam_row, AutoScrollAction, AutoScrollOutcome, AutoScrollPlanner, OutputFormat,
-    PageBasis, PageMetrics, PixelFormat, ScrollFrame, ScrollStitcher, SegmentConfig, SplitMode,
-    StitchStep, StreamingSegmenter,
+    PageBasis, PageMetrics, PixelFormat, ScrollDirection, ScrollFrame, ScrollStitcher,
+    SegmentConfig, SplitMode, StitchStep, StreamingSegmenter,
 };
 
 const WIDTH: usize = 120;
@@ -176,7 +176,7 @@ fn stitches_bgra_and_streaming_drain_over_40k_px_constant_memory() {
     // First frame as BGRA to verify channel conversion.
     let first_rgba = page.frame(0, false);
     let mut first_bgra = first_rgba.pixels.clone();
-    for px in first_bgra.chunks_exact_mut(4) {
+    for px in first_bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let mut stitcher = ScrollStitcher::new(ScrollFrame::new(
@@ -457,6 +457,7 @@ fn segmenter_splits_by_pages_and_writes_valid_multipage_pdf() {
     let config = SegmentConfig {
         output_dir: dir.clone(),
         base_name: "sheet".to_string(),
+        direction: ScrollDirection::Vertical,
         format: OutputFormat::PngAndPdf,
         split_mode: SplitMode::ByPages {
             pages_per_segment: 1.0,
@@ -500,6 +501,7 @@ fn segmenter_splits_by_file_size_strictly_under_limit() {
     let config = SegmentConfig {
         output_dir: dir.clone(),
         base_name: "sized".to_string(),
+        direction: ScrollDirection::Vertical,
         format: OutputFormat::Png,
         split_mode: SplitMode::ByFileSize { max_bytes },
         page_basis: PageBasis::A4,
@@ -511,7 +513,7 @@ fn segmenter_splits_by_file_size_strictly_under_limit() {
     let mut seed: u64 = 0x9e3779b97f4a7c15;
     for _chunk in 0..12 {
         let mut chunk_rgba = vec![255u8; width * 60 * 4];
-        for px in chunk_rgba.chunks_exact_mut(4) {
+        for px in chunk_rgba.as_chunks_mut::<4>().0 {
             seed = seed
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
@@ -541,4 +543,144 @@ fn segmenter_splits_by_file_size_strictly_under_limit() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stitches_horizontal_wide_sheet_with_frozen_left_column_and_landscape_pdf() {
+    let dir = temp_dir("horizontal-wide");
+    let frame_w = 320;
+    let frame_h = 140;
+    let frozen_left = 48;
+    let total_sheet_cols = 1400;
+
+    // Build a wide horizontal sheet (height = frame_h, width = total_sheet_cols)
+    // by transposing a tall synthetic page (each column is distinct).
+    let base_tall = Page::new(frame_h, total_sheet_cols, frozen_left, 0, frame_w, 0..0);
+    let make_horizontal_frame =
+        |scroll_x: usize| -> ScrollFrame { base_tall.frame(scroll_x, false).transpose() };
+
+    let first = make_horizontal_frame(0);
+    assert_eq!(first.width, frame_w);
+    assert_eq!(first.height, frame_h);
+
+    let mut stitcher = ScrollStitcher::new(first.transpose());
+    let config = SegmentConfig {
+        output_dir: dir.clone(),
+        base_name: "wide".to_string(),
+        direction: ScrollDirection::Horizontal,
+        format: OutputFormat::PngAndPdf,
+        split_mode: SplitMode::ByHeight { max_height_px: 400 },
+        page_basis: PageBasis::A4,
+        smart_seam: false,
+        scale: 2.0,
+    };
+    let mut seg = StreamingSegmenter::new(config, frame_h, frame_w).unwrap();
+
+    for scroll_x in [80, 175, 290, 410, 560, 700, 820] {
+        let frame = make_horizontal_frame(scroll_x);
+        let step = stitcher.add(frame.transpose(), None);
+        assert!(
+            matches!(step, StitchStep::Grew(_)),
+            "horizontal stitch failed at x={scroll_x}: {step:?} ({:?})",
+            stitcher.last_failure()
+        );
+        let drained = stitcher.drain_stable_rows(usize::MAX);
+        seg.push_rows(&drained).unwrap();
+    }
+    assert_eq!(stitcher.proven_header(), frozen_left);
+
+    let (_, rem) = stitcher.finish();
+    seg.push_rows(&rem).unwrap();
+    let summary = seg.finish().unwrap();
+
+    assert_eq!(summary.direction, ScrollDirection::Horizontal);
+    assert_eq!(summary.width_px, 820 + frame_w);
+    assert_eq!(summary.total_height_px, frame_h);
+    assert_eq!(summary.segments.len(), 3);
+    assert_eq!(summary.segments[0].width_px, 400);
+    assert_eq!(summary.segments[0].height_px, frame_h);
+    assert_eq!(summary.segments[1].width_px, 400);
+    assert_eq!(summary.segments[1].height_px, frame_h);
+    assert_eq!(summary.segments[2].width_px, 820 + frame_w - 800);
+    assert_eq!(summary.segments[2].height_px, frame_h);
+
+    let pdf_bytes = fs::read(summary.pdf_path.unwrap()).unwrap();
+    let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+    assert!(pdf_text.starts_with("%PDF-1.4\n"));
+    assert!(pdf_text.contains("/Count 3"));
+    assert!(pdf_text.contains("%%EOF"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stitches_horizontal_sparse_periodic_empty_columns_without_lost_track() {
+    // Reproduces scrolling horizontally into mostly empty repeating spreadsheet columns
+    // where >90% of pixels are identical periodic gridlines and only tiny column-header
+    // glyphs (~8% of column width) distinguish each column.
+    let col_w = 144usize;
+    let total_cols = 24usize;
+    let doc_w = col_w * total_cols;
+    let vp_w = 960usize;
+    let vp_h = 520usize;
+    let frozen_left = 80usize;
+
+    let mut canvas = vec![255u8; doc_w * vp_h * 4];
+    for y in 0..vp_h {
+        let is_row_grid = y % 32 == 0;
+        let in_header = (6..24).contains(&y);
+        for x in 0..doc_w {
+            let col_idx = x / col_w;
+            let local_x = x % col_w;
+            let p = (y * doc_w + x) * 4;
+            let mut rgb = if y < 30 {
+                [238, 240, 244]
+            } else if is_row_grid || local_x == 0 {
+                [214, 218, 224]
+            } else {
+                [255, 255, 255]
+            };
+            // Tiny unique binary glyph in each column header (12 px wide = 8.3% of 144 px column).
+            if in_header && (66..78).contains(&local_x) {
+                let bit = ((local_x - 66) / 2) + ((y - 6) / 6) * 6;
+                let hash =
+                    (col_idx.wrapping_mul(1_103_515_245).wrapping_add(12345) >> (bit % 16)) & 1;
+                if hash == 1 {
+                    rgb = [32, 36, 44];
+                }
+            }
+            canvas[p] = rgb[0];
+            canvas[p + 1] = rgb[1];
+            canvas[p + 2] = rgb[2];
+            canvas[p + 3] = 255;
+        }
+    }
+
+    let crop = |x_scroll: usize| -> ScrollFrame {
+        let mut rgba = vec![0u8; vp_w * vp_h * 4];
+        for y in 0..vp_h {
+            for x in 0..vp_w {
+                let src_x = if x < frozen_left { x } else { x_scroll + x };
+                let src = (y * doc_w + src_x) * 4;
+                let dst = (y * vp_w + x) * 4;
+                rgba[dst..dst + 4].copy_from_slice(&canvas[src..src + 4]);
+            }
+        }
+        ScrollFrame::new(vp_w, vp_h, rgba, PixelFormat::Rgba)
+    };
+
+    let mut stitcher = ScrollStitcher::new(crop(0).transpose());
+    let mut x_scroll = 0usize;
+    // Exact multiples of column width (288 = 2 * 144) — the hardest periodic case!
+    for _ in 0..8 {
+        x_scroll += col_w * 2;
+        let step = stitcher.add(crop(x_scroll).transpose(), Some(col_w * 2));
+        assert_eq!(
+            step,
+            StitchStep::Grew(col_w * 2),
+            "failed at x_scroll={x_scroll}: {:?}",
+            stitcher.last_failure()
+        );
+    }
+    assert_eq!(stitcher.total_height(), vp_w + col_w * 16);
 }

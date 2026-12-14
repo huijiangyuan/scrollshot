@@ -129,7 +129,7 @@ impl StreamingPdfWriter {
         }
         let pixel_count = (width as usize) * (height as usize);
         let mut rgb = Vec::with_capacity(pixel_count * 3);
-        for px in rgba[..pixel_count * 4].chunks_exact(4) {
+        for px in rgba[..pixel_count * 4].as_chunks::<4>().0 {
             let a = px[3] as u16;
             if a == 255 {
                 rgb.push(px[0]);

@@ -1,8 +1,32 @@
+/// Direction of scrolling capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollDirection {
+    /// Top-to-bottom scrolling (produces a tall image).
+    Vertical,
+    /// Left-to-right scrolling (produces a wide image).
+    Horizontal,
+}
+
 /// Pixel layout of a captured frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
     Rgba,
     Bgra,
+}
+
+/// Transposes tightly packed 8-bit RGBA pixels `(width, height)` into `(height, width)`.
+pub fn transpose_rgba(width: usize, height: usize, rgba: &[u8]) -> (usize, usize, Vec<u8>) {
+    assert_eq!(rgba.len(), width * height * 4);
+    let mut out = vec![0u8; rgba.len()];
+    for y in 0..height {
+        let src_row = y * width;
+        for x in 0..width {
+            let src = (src_row + x) * 4;
+            let dst = (x * height + y) * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    (height, width, out)
 }
 
 /// One captured frame of the scrolling region (tightly packed 32-bit pixels).
@@ -31,6 +55,18 @@ impl ScrollFrame {
 
     pub fn from_rgba(width: usize, height: usize, pixels: Vec<u8>) -> Self {
         Self::new(width, height, pixels, PixelFormat::Rgba)
+    }
+
+    /// Transposes `(width, height)` into `(height, width)` so horizontal scrolling can reuse
+    /// the vertical stitcher, fixed-bar detector, gutter-shift matcher, and seam finder identically.
+    pub fn transpose(&self) -> Self {
+        let (new_w, new_h, pixels) = transpose_rgba(self.width, self.height, &self.pixels);
+        Self {
+            width: new_w,
+            height: new_h,
+            pixels,
+            format: self.format,
+        }
     }
 
     /// Computes a fast sampled content fingerprint (used to detect whether the screen changed).
@@ -103,7 +139,7 @@ impl ScrollFrame {
             PixelFormat::Rgba => dst.extend_from_slice(slice),
             PixelFormat::Bgra => {
                 dst.reserve(slice.len());
-                for px in slice.chunks_exact(4) {
+                for px in slice.as_chunks::<4>().0 {
                     dst.push(px[2]);
                     dst.push(px[1]);
                     dst.push(px[0]);

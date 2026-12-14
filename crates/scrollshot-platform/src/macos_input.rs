@@ -1,4 +1,8 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
+
+use objc2::runtime::{AnyObject, Bool};
+use objc2::{class, msg_send};
+use objc2_core_foundation::{CGPoint as CfPoint, CGRect as CfRect, CGSize as CfSize};
 
 use crate::{DisplayInfo, ScreenRect};
 
@@ -84,6 +88,103 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     static kAXTrustedCheckOptionPrompt: CFTypeRef;
+}
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
+
+const NS_WINDOW_STYLE_MASK_TITLED: usize = 1 << 0;
+const NS_WINDOW_STYLE_MASK_RESIZABLE: usize = 1 << 3;
+const NS_STATUS_WINDOW_LEVEL: isize = 25;
+const NS_POPUP_MENU_WINDOW_LEVEL: isize = 101;
+
+/// Locks an overlay `NSWindow` (matched by window title) so macOS AppKit can never move
+/// or resize it during mouse drags, aligns its exact Cocoa frame across multi-monitor /
+/// mixed-DPI setups, and configures click passthrough + window level.
+///
+/// Must be called on the main UI thread. Returns `true` if the target window was found.
+pub fn lock_overlay_window(title: &str, rect: ScreenRect, mouse_passthrough: bool) -> bool {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return false;
+        }
+        let windows: *const AnyObject = msg_send![app, windows];
+        if windows.is_null() {
+            return false;
+        }
+        let count: usize = msg_send![windows, count];
+        let main_h = CGDisplayBounds(CGMainDisplayID()).size.height;
+        let target_frame = CfRect::new(
+            CfPoint::new(rect.x, main_h - (rect.y + rect.height)),
+            CfSize::new(rect.width, rect.height),
+        );
+        let target_level = if mouse_passthrough {
+            NS_STATUS_WINDOW_LEVEL
+        } else {
+            NS_POPUP_MENU_WINDOW_LEVEL
+        };
+
+        for idx in 0..count {
+            let win: *mut AnyObject = msg_send![windows, objectAtIndex: idx];
+            if win.is_null() {
+                continue;
+            }
+            let title_obj: *const AnyObject = msg_send![win, title];
+            if title_obj.is_null() {
+                continue;
+            }
+            let utf8: *const c_char = msg_send![title_obj, UTF8String];
+            if utf8.is_null() {
+                continue;
+            }
+            let Ok(win_title) = CStr::from_ptr(utf8).to_str() else {
+                continue;
+            };
+            if win_title != title {
+                continue;
+            }
+
+            // Hard-lock window against ANY mouse drag or resize gesture.
+            let movable: Bool = msg_send![win, isMovable];
+            if movable.as_bool() {
+                let _: () = msg_send![win, setMovable: Bool::NO];
+            }
+            let bg_movable: Bool = msg_send![win, isMovableByWindowBackground];
+            if bg_movable.as_bool() {
+                let _: () = msg_send![win, setMovableByWindowBackground: Bool::NO];
+            }
+            let mask: usize = msg_send![win, styleMask];
+            let stripped = mask & !(NS_WINDOW_STYLE_MASK_RESIZABLE | NS_WINDOW_STYLE_MASK_TITLED);
+            if stripped != mask {
+                let _: () = msg_send![win, setStyleMask: stripped];
+            }
+            let ignores: Bool = msg_send![win, ignoresMouseEvents];
+            if ignores.as_bool() != mouse_passthrough {
+                let _: () = msg_send![win, setIgnoresMouseEvents: Bool::new(mouse_passthrough)];
+            }
+            let level: isize = msg_send![win, level];
+            if level != target_level {
+                let _: () = msg_send![win, setLevel: target_level];
+            }
+            let cur: CfRect = msg_send![win, frame];
+            let drifted = (cur.origin.x - target_frame.origin.x).abs() > 0.5
+                || (cur.origin.y - target_frame.origin.y).abs() > 0.5
+                || (cur.size.width - target_frame.size.width).abs() > 0.5
+                || (cur.size.height - target_frame.size.height).abs() > 0.5;
+            if drifted {
+                let _: () = msg_send![win, setFrame: target_frame, display: Bool::YES];
+            }
+            if !mouse_passthrough {
+                let is_key: Bool = msg_send![win, isKeyWindow];
+                if !is_key.as_bool() {
+                    let _: () = msg_send![win, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+                }
+            }
+            return true;
+        }
+        false
+    }
 }
 
 pub fn has_screen_capture_permission() -> bool {
@@ -184,6 +285,39 @@ pub fn mouse_location() -> (f64, f64) {
 pub fn warp_cursor_to(x: f64, y: f64) {
     unsafe {
         let _ = CGWarpMouseCursorPosition(CGPoint { x, y });
+    }
+}
+
+/// Posts smooth horizontal pixel-unit scroll wheel micro-events.
+/// Negative `delta_points` scrolls right (reveals content further right); positive scrolls left.
+pub fn post_scroll_horizontal_pixels(x: f64, y: f64, delta_points: i32) {
+    if delta_points == 0 {
+        return;
+    }
+    let sign = if delta_points < 0 { -1 } else { 1 };
+    let mut remaining = delta_points.abs();
+    let max_chunk = 28;
+    while remaining > 0 {
+        let step = remaining.min(max_chunk);
+        remaining -= step;
+        unsafe {
+            let event = CGEventCreateScrollWheelEvent2(
+                std::ptr::null(),
+                K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                2,
+                0,
+                sign * step,
+                0,
+            );
+            if !event.is_null() {
+                CGEventSetLocation(event, CGPoint { x, y });
+                CGEventPost(K_CG_HID_EVENT_TAP, event);
+                CFRelease(event as CFTypeRef);
+            }
+        }
+        if remaining > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
     }
 }
 
